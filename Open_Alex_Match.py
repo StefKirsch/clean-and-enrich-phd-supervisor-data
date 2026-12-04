@@ -18,7 +18,6 @@ from pyalex import config # to set email_address
 import pandas as pd
 from sentence_transformers import SentenceTransformer
 from os import environ, path
-import matplotlib.pyplot as plt
 import sys
 from tqdm import tqdm
 
@@ -38,7 +37,6 @@ from src.api_cache_helpers import (
     ensure_openalex_budget_available,
     initialize_request_cache,
 )
-from src.plotters import PhDMatchPlotter, ContributorMatchPlotter
 from src.thesis_metadata import ThesisSource, load_extraction_thesis_metadata, prepared_thesis_metadata_path
 
 # Use metadata prepared from the full dataset before starting API work.
@@ -308,7 +306,7 @@ extraction_df.to_csv(output_filename, index=False)
 extraction_df
 
 # %% [markdown]
-# ## 4. Analysis and Visualization
+# ## 4. Extraction diagnostics
 
 # %% [markdown]
 # Load the extraction dataset from file in case we didn't run the extraction
@@ -373,15 +371,4 @@ pubs_phd_not_confirmed_df = (
 pubs_phd_not_confirmed_df.to_csv("data/output/phds_not_confirmed.csv", index=False)
 
 pubs_phd_not_confirmed_df
-
-# %%
-plotter = PhDMatchPlotter(extraction_df)
-ax = plotter.plot()
-plt.show()
-
-# %%
-plotter = ContributorMatchPlotter(extraction_df)
-ax = plotter.plot()
-plt.show()
-
 
