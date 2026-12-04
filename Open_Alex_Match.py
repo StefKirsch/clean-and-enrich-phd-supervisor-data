@@ -39,6 +39,13 @@ from src.api_cache_helpers import (
     initialize_request_cache,
 )
 from src.plotters import PhDMatchPlotter, ContributorMatchPlotter
+from src.thesis_metadata import ThesisSource, load_extraction_thesis_metadata, prepared_thesis_metadata_path
+
+# Use metadata prepared from the full dataset before starting API work.
+data_config_path = environ.get("OPENALEX_DATASET_CONFIG", "dataset_config.yaml")
+data_config = read_config(data_config_path)
+metadata_path = prepared_thesis_metadata_path(data_config["dataset_path"])
+prepared_metadata = load_extraction_thesis_metadata(metadata_path)
 
 # Initialize tqdm for progress bars
 tqdm.pandas(
@@ -48,9 +55,6 @@ tqdm.pandas(
     bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}]"
 )
 
-# Install the cache before any API calls are made.
-# This will cache every API call to Open Alex and if a cached version of the call is available,
-# it will be preferred over making a new API call.
 initialize_request_cache()
 
 # %% [markdown]
@@ -114,10 +118,6 @@ else:
 # ### 2.1 Cleaned processed NARCIS dataset
 
 # %%
-# Read configuration, including information on which subset of the data to use
-data_config_path = environ.get("OPENALEX_DATASET_CONFIG", "dataset_config.yaml")
-data_config = read_config(data_config_path)
-
 # Get the file name for the output file
 output_filename = data_config['output_filename'] or None
 
@@ -247,12 +247,14 @@ with tqdm(
             refresh=True,
         )
         try:
+            row_metadata = prepared_metadata.get(ThesisSource.from_row(row).key, ()) if prepared_metadata else ()
             row_result = find_phd_and_supervisors_in_row(
                 row,
                 model,
                 row_number=row_number,
                 total_rows=len(pubs_high_contrib_df),
                 min_rank_contrib=min_rank_contrib,
+                thesis_metadata=row_metadata,
             )
         except OpenAlexDailyLimitError as exc:
             raise SystemExit(
@@ -286,8 +288,12 @@ if entries_with_skipped_data:
 else:
     print(
         f"Full extraction completed successfully: all "
-        f"{len(pubs_high_contrib_df)} entries were processed without skipped data."
+        f"{len(pubs_high_contrib_df)} entries were processed without OpenAlex request errors."
     )
+
+entries_without_year = extraction_df.loc[extraction_df["year"].isna(), "integer_id"].nunique()
+if entries_without_year:
+    print(f"Retained {entries_without_year} entries without matching because the thesis year was missing or invalid.")
 
 extraction_df
 

@@ -1,22 +1,28 @@
 import logging
 import re
-import unicodedata
 from contextvars import ContextVar
 from datetime import datetime
-from html import unescape
 from logging.handlers import RotatingFileHandler
 from os import getpid, path, makedirs
 from time import monotonic
 
+from nameparser import HumanName
 from pyalex import Authors, Works, config
 import pandas as pd
 import numpy as np
+import requests
 from requests.exceptions import RequestException
 from sentence_transformers import util
 
 from src.api_cache_helpers import OpenAlexDailyLimitError
 from src.io_helpers import fetch_supervisors_from_pilot_dataset, remove_illegal_title_characters
-from src.clean_names_helpers import format_name_to_firstname_lastname, name_sanity_check
+from src.clean_names_helpers import (
+    first_token_of_given, format_name_to_firstname_lastname, given_name_initials,
+    is_compact_given_initials, name_sanity_check,
+)
+from src.thesis_metadata import (
+    ThesisMetadata, doi_key, normalize_publication_title, orcid_key, source_doi_hint, thesis_year,
+)
 from src.dataset_config_helpers import validate_contributor_search_limit
 
 
@@ -82,10 +88,12 @@ class AuthorRelations:
         years_tolerance=0,
         thesis_identifier=None,
         min_rank_contrib=None,
+        thesis_metadata=(),
     ):
         self.integer_id = integer_id
         self.thesis_identifier = thesis_identifier
-        self.phd_name = phd_name
+        self.thesis_metadata = thesis_metadata
+        self.phd_name = phd_name if isinstance(phd_name, str) else ""
         self.n_name_search_matches = None # Number of matches for the PhD candidate's name between NARCIS and OpenAlex
         self.title = title # title of the thesis as it appears in Narcis
         self.title_open_alex = None # candidate work titles in the target years, ordered by similarity
@@ -97,7 +105,7 @@ class AuthorRelations:
         self.affiliation_match = None # True if we have a match between Narcis institution and OpenAlex institution
         self.phd_match_score = None # match score for the PhD candidate
         self.thesis_id = None # OpenAlex ID of the thesis
-        self.year = year
+        self.year = thesis_year(year)
         self.institution = institution
         self.phd_publications = [] # OpenAlex data for the works of the author with the OpenAlex ID we identified for the PhD candidate
         # Retain source ranks; plain name lists remain supported for direct callers.
@@ -110,6 +118,10 @@ class AuthorRelations:
         self.years_tolerance = years_tolerance
         self.phd_candidate = None
         self.phd_match_by = None
+        self.phd_decision_reason = None
+        self.phd_thesis_author_id = None
+        self.verified_thesis_doi = None
+        self.allow_contributor_search = True
         self.potential_supervisors = []
         self.deduplication_score = 0
         self.processing_error = None
@@ -148,6 +160,8 @@ class AuthorRelations:
         If years_tolerance is negative, includes years before self.year.
         If years_tolerance is positive, includes years after self.year.
         """
+        if self.year is None:
+            return set()
         if self.years_tolerance == 0:
             return [self.year]
         elif self.years_tolerance > 0:
@@ -294,180 +308,236 @@ class AuthorRelations:
         )
 
     def search_phd_candidate(self):
-        """
-        Search for the PhD candidate by name and validate by name match, fuzzy match of works and institution.
-        Evaluate only the first 10 OpenAlex name-search results, in API order,
-        then decide which best matches criteria.
-
-        Now we also assign a 'match_score' to each candidate:
-            match_score = n_close_matches + (50 if exact_match) + (20 if near_exact_match) + (20 if affiliation_match)
-        Then we pick the candidate with the highest match_score.
-
-        Store the OpenAlex work ID of that candidate's highest-similarity work
-        in the target years if it meets similarity_cutoff; otherwise leave
-        thesis_id unset. Keep all target-year titles for matching diagnostics.
-
-        Log a table representation of the sorted DataFrame.
-        """
-        self.logger.info(f"Searching for PhD candidate: {self.phd_name}")
-        
-        # Search for candidates by PhD name
-        candidates = Authors().search(self.phd_name).get(page=1, per_page=10)
-        self.logger.debug(f"Found: {len(candidates)} people who are potential matches.")
-
-        # If no candidates are found, log and return
-        if not candidates:
-            self.logger.warning("No candidates found with the given PhD name.")
+        """Resolve author profiles using name search, thesis evidence and autocomplete."""
+        if self.year is None:
+            self.phd_decision_reason = "Missing or invalid thesis year"
+            self.allow_contributor_search = False
+            self.log_progress("PHD SEARCH SKIPPED", self.phd_decision_reason)
             return None
 
-        # Allocate data frame for works of PhD candidates
-        df_works = pd.DataFrame()
-        
-        # Collect raw and processed info for all candidates
-        candidates_info = []
-        for candidate in candidates:
-                        
-            # Some basic sanity checking if the two names could realistically refer to the same person
-            if not name_sanity_check(self.phd_name, candidate['display_name']):
-                continue
-            
-            self.logger.debug(f"Evaluating candidate: {candidate['display_name']} (ID: {candidate['id']})")
-            affiliation_match = self.check_affiliation(candidate)
-
-            # Retrieve the publications for the current candidate
-            df_works_candidate = get_authored_works(author_id=candidate["id"], author_name=candidate["display_name"])
-            
-            df_works_candidate = compute_and_sort_works_by_title_similarities(
-                df_works_candidate, 
-                reference_title=self.title, 
-                model=self.model
-                )
-            
-            df_works_candidate_in_target_years = get_works_in_target_years(
-                df_works_candidate, 
-                year=self.year, 
-                years_offset=self.years_offset_phd_matching
-                )
-            
-            work_ids_open_alex_in_target_years = df_works_candidate_in_target_years["work_id"].tolist()
-            titles_open_alex_in_target_years = df_works_candidate_in_target_years["title"].tolist()
-            
-            # Calculate the maximum similarity
-            if not df_works_candidate_in_target_years.empty: # check if data frame has rows
-                title_similarities_in_target_years = df_works_candidate_in_target_years["similarity"].tolist()
-                max_similarity = max(title_similarities_in_target_years, default=0.0)
-            else:
-                title_similarities_in_target_years = []
-                max_similarity = 0.0  # No data means similarity is 0.0
-
-            # Quantify degree of match and number of close matches
-            
-            # We do not require 1.0, because some models like specter are very strict for giving a perfect score.
-            # A manual evaluation for specter showed that values of 0.99 and more were always exact matches, with only 
-            # non-semantic differences.
-            exact_match = (max_similarity >= 0.99)
-            near_exact_match = (max_similarity >= 0.9)
-            close_matches = [val for val in title_similarities_in_target_years if val >= self.similarity_cutoff]
-            n_close_matches = len(close_matches)
-
-            # Works are sorted by descending title similarity. Select a single
-            # qualifying row in the target years and retain its OpenAlex ID.
-            thesis_matches = df_works_candidate_in_target_years.loc[
-                df_works_candidate_in_target_years["similarity"] >= self.similarity_cutoff
-            ]
-            thesis_id = thesis_matches.iloc[0]["work_id"] if not thesis_matches.empty else None
-
-            candidates_info.append({
-                'candidate': candidate,
-                'candidate_name': candidate['display_name'],
-                'candidate_id': candidate['id'],
-                'candidate_orcid': candidate['orcid'],
-                'thesis_id': thesis_id,
-                'ids_open_alex': work_ids_open_alex_in_target_years,
-                'titles_open_alex': titles_open_alex_in_target_years,
-                'title_similarities': title_similarities_in_target_years,
-                'max_similarity': max_similarity,
-                'exact_match': exact_match,
-                'near_exact_match': near_exact_match,
-                'close_matches': close_matches,
-                'n_close_matches': n_close_matches,
-                'affiliation_match': affiliation_match
-            })
-            
-            # Append the works of the open alex author to the dataframe of all potential works of the phd candidate 
-            df_works = pd.concat([df_works, df_works_candidate], ignore_index=True)
-        
-        # No candidates that passed the name sanity check
-        if not candidates_info:
-            self.logger.warning("No candidates found that passed the name sanity check with the given PhD name.")
-            return None
-        
-        # Convert to a DataFrame for ranking
-        candidates_info_with_scores = pd.DataFrame(candidates_info)
-
-        # Assign 'match_score' using given criteria
-        # 1. Number of close matches
-        # 2. +50 if we have an exact match
-        # 3. +20 if we have a near exact match
-        # 4. +20 if we have an affiliation match
-        candidates_info_with_scores = candidates_info_with_scores.assign(
-            match_score=(
-                candidates_info_with_scores['n_close_matches']
-                + candidates_info_with_scores['exact_match'].astype(int) * 50
-                + candidates_info_with_scores['near_exact_match'].astype(int) * 20
-                + candidates_info_with_scores['affiliation_match'].astype(int) * 20
-            )
+        self.logger.info("Searching for PhD candidate: %s", self.phd_name)
+        candidates = (
+            Authors().search(self.phd_name).get(page=1, per_page=10)[:10]
+            if self.phd_name.strip() else []
         )
-
-        # Sort by match_score and max_similarity (descending)
-        candidates_info_with_scores = candidates_info_with_scores.sort_values(
-            by=['match_score', 'max_similarity'],
-            ascending=[False, False],
-            ignore_index=True
-        )
-
-
-        columns_to_show = [
-            'candidate_name', 'candidate_id', 'candidate_orcid', 'match_score',
-            'max_similarity', 'n_close_matches', 'exact_match', 'near_exact_match', 'affiliation_match'
-        ]
-        self.logger.debug(f"Ranked candidates:\n{candidates_info_with_scores[columns_to_show].to_string(index=False)}")
-
-        # Select the row of the best candidate (highest match_score) and convert that to dict
-        best_candidate_info = candidates_info_with_scores.iloc[0].to_dict()
-        
-        # Store the publication of the best candidate in a class variable
-        self.phd_publications = df_works.query("author_id == @best_candidate_info['candidate_id']")
-
-        # get the number of name search matches for the candidate name in NARCIS
         self.n_name_search_matches = len(candidates)
-        # Assign values to the object for the best match for the candidate
-        self.phd_candidate = best_candidate_info['candidate']
-        
-        # Decide whether we think we confirmed this candidate or not
-        criteria_met = best_candidate_info['match_score'] > 0
-        
-        # For reference, indicate how we arrived at this candidate
-        self.phd_match_by = "ranking" if criteria_met else None
-        self.title_open_alex = best_candidate_info['titles_open_alex']
-        self.title_similarities = best_candidate_info['title_similarities']
-        self.max_title_similarity = best_candidate_info['max_similarity']
-        self.n_close_matches = best_candidate_info['n_close_matches']
-        self.exact_match = best_candidate_info['exact_match']
-        self.near_exact_match = best_candidate_info['near_exact_match']
-        self.affiliation_match = best_candidate_info['affiliation_match']
-        self.phd_match_score = best_candidate_info['match_score']
-        
-        self.thesis_id = best_candidate_info['thesis_id']
 
-        self.logger.info(
-            f"PhD candidate confirmed by {self.phd_match_by}: {self.phd_candidate['display_name']}"
-        )
-        self.logger.info(
-            f"{len(self.phd_publications)} publications found for that candidate."
-        )
+        # A regular search must pass the primary-name check before fetching works.
+        evaluated = {}
+        for candidate in candidates:
+            name = candidate.get("display_name")
+            identity = _openalex_author_id(candidate.get("id"))
+            if not identity or not name or not name_sanity_check(self.phd_name, name):
+                continue
+            if identity not in evaluated:
+                evaluated[identity] = self._evaluate_phd(
+                    candidate, get_authored_works(candidate["id"], name)
+                )
+        baseline = max(evaluated.values(), key=_phd_score_order, default=None)
+        self.allow_contributor_search = bool(baseline and baseline["score"] > 0)
 
+        hinted_doi = source_doi_hint(self.thesis_identifier)
+        direct = [record for record in self.thesis_metadata if record.doi == hinted_doi]
+        if not direct and hinted_doi and self.phd_name.strip():
+            direct = [ThesisMetadata(hinted_doi, self.phd_name.strip(), None)]
+        anchor, conflicted = self._resolve_thesis_author(direct)
+        if not (anchor or conflicted or (baseline and baseline["lexical"] and baseline["affiliation"])):
+            candidates_by_title = (record for record in self.thesis_metadata if record.doi != hinted_doi)
+            anchor, conflicted = self._resolve_thesis_author(candidates_by_title)
+        if anchor:
+            profile, work, metadata_record, thesis_author_id = anchor
+            identity = _openalex_author_id(profile["id"])
+            existing = evaluated.get(identity)
+            works = existing["works"] if existing is not None else _authored_works_frame(
+                [], profile["id"], profile["display_name"],
+            )
+            if work is not None:
+                work_id = _openalex_work_id(work["id"])
+                if not works["work_id"].map(_openalex_work_id).eq(work_id).any():
+                    thesis_work = _authored_works_frame([work], profile["id"], profile["display_name"])
+                    thesis_work["retrieval_order"] = len(works)
+                    works = pd.concat([works, thesis_work], ignore_index=True)
+                self.thesis_id = work["id"]
+                self.phd_thesis_author_id = thesis_author_id
+            self.verified_thesis_doi = metadata_record.doi
+            selected = self._evaluate_phd(profile, works)
+            method = "repository_doi" if work is not None else "repository_orcid"
+            self._record_phd_decision(selected, method, "Thesis metadata and author evidence agree")
+            return self.phd_candidate
+
+        selected, method, reason = self._choose_phd_candidate(evaluated, conflicted)
+        remaining = 10 - len(evaluated)
+        if not method and not conflicted and self.phd_name.strip() and remaining:
+            suggested = self._autocomplete_author_profiles(self.phd_name, evaluated)
+            extra = {}
+            for candidate, initials in suggested[:remaining]:
+                identity = _openalex_author_id(candidate["id"])
+                extra[identity] = self._evaluate_phd(
+                    candidate, get_authored_works(candidate["id"], candidate["display_name"])
+                )
+                extra[identity]["matching_initials"] = initials
+            proposed, new_method, new_reason = self._choose_phd_candidate(
+                {**evaluated, **extra}, False, autocomplete=True
+            )
+            if new_method and _openalex_author_id(proposed["profile"]["id"]) in extra:
+                selected, method, reason = proposed, new_method, new_reason
+                evaluated.update(extra)
+                self.allow_contributor_search = True
+                self.logger.info("Autocomplete recovered the PhD profile for %r.", self.phd_name)
+
+        if selected is None:
+            self.phd_decision_reason = reason
+            return None
+        self._record_thesis_work(evaluated.values())
+        self._record_phd_decision(selected, method, reason)
         return self.phd_candidate
+
+    def _choose_phd_candidate(self, evaluated, conflicted, *, autocomplete=False):
+        baseline = max(evaluated.values(), key=_phd_score_order, default=None)
+        if conflicted:
+            return baseline, None, "Conflicting thesis authorship"
+        if baseline is None:
+            return None, None, "No supported author candidate"
+
+        ordered = sorted(evaluated.values(), key=lambda value: value["coauthored_works"], reverse=True)
+        leader = ordered[0]
+        runner_up_count = ordered[1]["coauthored_works"] if len(ordered) > 1 else 0
+        coauthor_match = (
+            leader["coauthored_works"] >= 2 and leader["coauthored_works"] - runner_up_count >= 2
+        )
+        if coauthor_match:
+            return leader, "coauthorship", "Distinct dated coauthor works"
+
+        weak = not baseline["near_exact"] and not baseline["affiliation"]
+        if baseline["score"] <= 0 or (autocomplete and weak):
+            return baseline, None, "No independent confirmation"
+        if autocomplete:
+            tied = any(
+                value is not baseline and _phd_score_order(value) == _phd_score_order(baseline)
+                for value in evaluated.values()
+            )
+            if tied:
+                return baseline, None, "Ambiguous title or name evidence"
+        else:
+            name_conflict = _conflicting_given_names(self.phd_name, baseline["profile"]["display_name"])
+            tied = any(
+                value is not baseline and value["score"] >= baseline["score"]
+                for value in evaluated.values()
+            )
+            if (weak and tied) or (name_conflict and not baseline["lexical"]):
+                return baseline, None, "Ambiguous title or name evidence"
+        return baseline, "ranking", "Title or affiliation evidence"
+
+    def _evaluate_phd(self, candidate, works):
+        ranked = compute_and_sort_works_by_title_similarities(
+            works.copy(), reference_title=self.title, model=self.model,
+        )
+        target = get_works_in_target_years(ranked, self.year, self.years_offset_phd_matching)
+        titles = target["title"].tolist()
+        similarities = target["similarity"].tolist()
+        max_similarity = max((value for value in similarities if pd.notna(value)), default=0.0)
+        close_matches = sum(value >= self.similarity_cutoff for value in similarities)
+        affiliation = self.check_affiliation(candidate)
+        exact = max_similarity >= 0.99
+        near_exact = max_similarity >= 0.9
+        title_key = normalize_publication_title(self.title)
+        return {
+            "profile": candidate, "works": ranked, "titles": titles, "similarities": similarities,
+            "max_similarity": max_similarity, "close_matches": close_matches,
+            "exact": exact, "near_exact": near_exact, "affiliation": affiliation,
+            "lexical": bool(title_key and any(normalize_publication_title(title) == title_key for title in titles)),
+            "score": close_matches + 50 * exact + 20 * near_exact + 20 * affiliation,
+            "coauthored_works": _count_phd_coauthored_works(
+                works, self.phd_name, candidate["id"], self.contributors, self.year, self.title,
+            ),
+        }
+
+    def _resolve_thesis_author(self, records):
+        """Use free singleton lookups to connect a repository creator with a thesis byline."""
+        matches = {}
+        conflict = False
+        for record in records:
+            try:
+                try:
+                    work = Works()[f"https://doi.org/{record.doi}"]
+                except RequestException as error:
+                    if error.response is None or error.response.status_code != 404:
+                        raise
+                    work = None
+                if work is None:
+                    if record.is_dissertation and record.orcid:
+                        profile = Authors()[f"https://orcid.org/{record.orcid}"]
+                        name = profile.get("display_name")
+                        if (
+                            _openalex_author_id(profile.get("id"))
+                            and orcid_key(profile.get("orcid")) == record.orcid
+                            and name and name_sanity_check(record.creator, name)
+                            and not _conflicting_given_names(record.creator, name)
+                        ):
+                            matches[record.doi] = (profile, None, record, None)
+                    continue
+                if not _matches_thesis_work(work, self.title, self.year) or doi_key(work.get("doi")) != record.doi:
+                    continue
+                byline = _thesis_bylines(work, record.creator)
+                if len(byline) != 1:
+                    conflict |= len(byline) > 1
+                    continue
+                authorship = byline[0]
+                author_id = _openalex_author_id(authorship["author"].get("id"))
+                # A conflicting printed ORCID is stronger evidence than the profile stub.
+                reported_orcid = orcid_key(authorship.get("raw_orcid"))
+                if record.orcid and reported_orcid and reported_orcid != record.orcid:
+                    conflict = True
+                    continue
+                profile = Authors()[author_id]
+                canonical_id = _openalex_author_id(profile.get("id"))
+                if not canonical_id:
+                    continue
+                if record.orcid:
+                    by_orcid = Authors()[f"https://orcid.org/{record.orcid}"]
+                    if _openalex_author_id(by_orcid.get("id")) != canonical_id:
+                        conflict = True
+                        continue
+                elif _conflicting_given_names(record.creator, _authorship_name(authorship)):
+                    conflict = True
+                    continue
+            except (RequestException, ValueError) as error:
+                self.logger.warning("Optional OpenAlex thesis lookup did not complete: %s", type(error).__name__)
+                continue
+            matches[record.doi] = (profile, work, record, authorship["author"]["id"])
+
+        if conflict or len(matches) > 1:
+            return None, True
+        return next(iter(matches.values()), None), False
+
+    def _record_phd_decision(self, selected, method, reason):
+        self.phd_candidate = selected["profile"]
+        self.phd_publications = selected["works"]
+        self.title_open_alex = selected["titles"]
+        self.title_similarities = selected["similarities"]
+        self.max_title_similarity = selected["max_similarity"]
+        self.n_close_matches = selected["close_matches"]
+        self.exact_match = selected["exact"]
+        self.near_exact_match = selected["near_exact"]
+        self.affiliation_match = selected["affiliation"]
+        self.phd_match_score = selected["score"]
+        self.phd_match_by = method
+        self.phd_decision_reason = reason
+        self.logger.info("PhD candidate %s: %s (%s)", self.phd_candidate["id"], reason, method or "unconfirmed")
+
+    def _record_thesis_work(self, candidates):
+        # Preserve the index's byline even when another profile wins identity matching.
+        matches = {}
+        for candidate in candidates:
+            for work in candidate["works"].to_dict("records"):
+                if not _matches_thesis_work(work, self.title, self.year):
+                    continue
+                bylines = _thesis_bylines(work, self.phd_name)
+                if len(bylines) == 1:
+                    work_id = work["work_id"]
+                    matches[_openalex_work_id(work_id)] = (work_id, bylines[0]["author"]["id"])
+        if len(matches) == 1:
+            self.thesis_id, self.phd_thesis_author_id = next(iter(matches.values()))
 
     def check_affiliation(self, candidate):
         """
@@ -702,9 +772,6 @@ class AuthorRelations:
         publication_indexes = build_publication_indexes(
             self.phd_publications, self.year, self.title
         )
-        works_by_coauthor = publication_indexes["works_by_coauthor"]
-        qualifying_works_by_coauthor = publication_indexes["qualifying_works_by_coauthor"]
-
         for contributor_rank, contributor_name in self.contributors:
             self.active_contributor_name = contributor_name
             self.active_contributor_rank = contributor_rank
@@ -715,7 +782,9 @@ class AuthorRelations:
             )
 
             supervisor_data = self._init_supervisor_record(contributor_name, contributor_rank)
-            if self.min_rank_contrib and contributor_rank > self.min_rank_contrib:
+            if not self.allow_contributor_search or (
+                self.min_rank_contrib and contributor_rank > self.min_rank_contrib
+            ):
                 self._match_local_coauthor(
                     supervisor_data, publication_indexes['qualifying_authorships']
                 )
@@ -735,170 +804,26 @@ class AuthorRelations:
                 f"Found {len(openalex_candidates)} OpenAlex candidates for '{contributor_name}'."
             )
             
-            if not openalex_candidates:
-                self.logger.debug(
-                    f"No OpenAlex matches for '{contributor_name}'. Adding placeholder entry."
-                )
-                self.log_progress(
-                    "CONTRIBUTOR END",
-                    f"source rank={contributor_rank} | "
-                    f"name={contributor_name!r} | supervisor confirmed=no",
-                )
-                continue
-
-            name_matches_open_alex = [] # Name match with OpenAlex
-            affiliation_candidates = {}
-            publication_candidates = {}
-            support_reasons = {}
-            shared_pub_union = set()
-            shared_work_union = set()
-            name_matched_pub_union = set()
-            name_matched_work_union = set()
-            all_shared_affils = set()
-            same_grad_inst_flag = False
-            pilot_flag = False
-
-            # Keep every compatible profile supported by either branch.
-            for candidate in openalex_candidates:
-                
-                # OpenAlex may find a profile via an alternative spelling or surname.
-                # Apply the same sanity check to each name, retaining the profile once.
-                candidate_names = [candidate['display_name']]
-                alternatives = candidate.get('display_name_alternatives')
-                if isinstance(alternatives, list):
-                    candidate_names.extend(alternatives)
-                if not any(
-                    isinstance(name, str) and name.strip()
-                    and name_sanity_check(contributor_name, name)
-                    for name in candidate_names
-                ):
-                    continue
-                
-                if candidate['display_name'] not in name_matches_open_alex:
-                    name_matches_open_alex.append(candidate['display_name'])
-
-                candidate_id = candidate.get('id')
-                if not isinstance(candidate_id, str) or not candidate_id.strip():
-                    continue
-
-                shared_works = works_by_coauthor.get(candidate_id, [])
-                shared_work_ids = {work['work_id'] for work in shared_works}
-                shared_pubs = {
-                    work['doi'] for work in shared_works
-                    if isinstance(work.get('doi'), str) and work['doi'].strip()
-                }
-                name_matched_work_union.update(shared_work_ids)
-                name_matched_pub_union.update(shared_pubs)
-
-                # Factual affiliation flags are separate from branch eligibility.
-                cand_affils = self.get_candidate_affiliations(
-                    candidate, in_target_years=True
-                )
-                shared_affils = phd_affiliations_at_graduation.intersection(cand_affils)
-                affiliation_supported = bool(
-                    phd_affiliations_at_graduation.intersection(
-                        self.get_candidate_affiliations(
-                            candidate, in_target_years=True, must_be_dutch=True
-                        )
-                    )
-                )
-                qualifying_works = qualifying_works_by_coauthor.get(candidate_id, [])
-                publication_supported = bool(qualifying_works)
-
-                if not affiliation_supported and not publication_supported:
-                    self.logger.debug(
-                        f"Name match '{candidate['display_name']}' lacks qualifying "
-                        f"support; retaining {len(shared_work_ids)} "
-                        "shared publications as unconfirmed evidence."
-                    )
-                    continue
-
-                reasons = support_reasons.setdefault(candidate_id, [])
-                if affiliation_supported:
-                    affiliation_candidates.setdefault(candidate_id, candidate)
-                    if "affiliation" not in reasons:
-                        reasons.append("affiliation")
-                if publication_supported:
-                    publication_candidates.setdefault(candidate_id, candidate)
-                    if "publication" not in reasons:
-                        reasons.append("publication")
-                all_shared_affils.update(shared_affils)
-
-                # Confirmed publication metadata uses only eligible profiles.
-                shared_work_union.update(shared_work_ids)
-                shared_pub_union.update(shared_pubs)
-
-                if self.institution in shared_affils:
-                    same_grad_inst_flag = True
-
-                if candidate_id in self.__class__.supervisors_in_pilot_dataset.values():
-                    pilot_flag = True
-                
-                self.logger.debug(
-                    f"Processing name match '{candidate['display_name']}' for NARCIS name '{contributor_name}': "
-                    f"{len(shared_work_ids)} shared publications, "
-                    f"{'same graduation institution' if same_grad_inst_flag else 'not same graduation institution'}, and "
-                    f"{'in pilot dataset' if pilot_flag else 'not in pilot dataset'}"
-                )
-
-            retained_candidates = dict(affiliation_candidates)
-            for candidate_id, candidate in publication_candidates.items():
-                retained_candidates.setdefault(candidate_id, candidate)
-            matched_candidates = list(retained_candidates.values())
-            criteria_met = bool(matched_candidates)
-
-            # One point per API-searched slot satisfying the affiliation branch.
-            self.deduplication_score += bool(affiliation_candidates)
-            if affiliation_candidates and publication_candidates:
-                sup_match_by = "Shared affiliation at graduation and qualifying shared publication."
-            elif affiliation_candidates:
-                sup_match_by = "Shared affiliation at graduation."
-            elif publication_candidates:
-                sup_match_by = "Qualifying shared publication."
-            else:
-                sup_match_by = ""
-
-            if not criteria_met:
-                shared_work_union = name_matched_work_union
-                shared_pub_union = name_matched_pub_union
-
-            thesis_coauthor_flag = (
-                self.thesis_id is not None and self.thesis_id in shared_work_union
+            self._match_searched_contributor(
+                supervisor_data, openalex_candidates, phd_affiliations_at_graduation, publication_indexes
             )
-            candidate_evidence = [
-                {
-                    "id": candidate_id,
-                    "name": candidate['display_name'],
-                    "orcid": candidate.get('orcid'),
-                    "support_reasons": support_reasons[candidate_id],
-                    "qualifying_work_ids": [
-                        work['work_id']
-                        for work in qualifying_works_by_coauthor.get(candidate_id, [])
-                    ],
-                }
-                for candidate_id, candidate in retained_candidates.items()
-            ]
-            
-            # Fill aggregated values
-            supervisor_data.update({
-                "name_matches_open_alex":     name_matches_open_alex,
-                "supervisor":                 matched_candidates,
-                "n_shared_inst_grad":         len(all_shared_affils),
-                "same_grad_inst":             same_grad_inst_flag,
-                "is_sup_in_pilot_dataset":    pilot_flag,
-                "n_shared_pubs":              len(shared_work_union),
-                "shared_pubs":                sorted(shared_pub_union),
-                "shared_work_ids":            sorted(shared_work_union),
-                "is_thesis_coauthor":         thesis_coauthor_flag,
-                "supervisor_confirmed":       criteria_met,
-                "candidate_evidence":         candidate_evidence,
-                "sup_match_by": (
-                    sup_match_by if criteria_met else ''
-                ),
-            })
-            
+            if not supervisor_data["supervisor_confirmed"]:
+                known_ids = {_openalex_author_id(candidate.get("id")) for candidate in openalex_candidates}
+                known_ids.add(_openalex_author_id(self.phd_candidate.get("id")))
+                suggestions = self._autocomplete_author_profiles(contributor_name, known_ids)
+                if suggestions:
+                    recovered = supervisor_data.copy()
+                    self._match_searched_contributor(
+                        recovered, [profile for profile, _ in suggestions],
+                        phd_affiliations_at_graduation, publication_indexes,
+                        autocomplete_initials={profile["id"]: initials for profile, initials in suggestions},
+                    )
+                    if recovered["supervisor_confirmed"]:
+                        supervisor_data.update(recovered)
+                        self.logger.info("Autocomplete recovered a contributor profile for %r.", contributor_name)
+
             # Logging match or not
-            if criteria_met:                
+            if supervisor_data["supervisor_confirmed"]:
                 self.logger.info(
                     f"Contributor '{contributor_name}' matched by {supervisor_data['sup_match_by']}"
                 )
@@ -911,7 +836,7 @@ class AuthorRelations:
                 "CONTRIBUTOR END",
                 f"source rank={contributor_rank} | "
                 f"name={contributor_name!r} | "
-                f"supervisor confirmed={'yes' if criteria_met else 'no'}",
+                f"supervisor confirmed={'yes' if supervisor_data['supervisor_confirmed'] else 'no'}",
             )
 
         self.logger.info(
@@ -921,6 +846,224 @@ class AuthorRelations:
             f"{sum(1 for s in self.potential_supervisors if s['supervisor_confirmed'])} confirmed supervisors."
         )
         return self.potential_supervisors
+
+    def _match_searched_contributor(
+        self, supervisor_data, openalex_candidates, phd_affiliations_at_graduation, publication_indexes,
+        *, autocomplete_initials=None,
+    ):
+        contributor_name = supervisor_data["contributor_name_narcis"]
+        works_by_coauthor = publication_indexes["works_by_coauthor"]
+        qualifying_works_by_coauthor = publication_indexes["qualifying_works_by_coauthor"]
+
+        name_matches_open_alex = [] # Name match with OpenAlex
+        affiliation_candidates = {}
+        publication_candidates = {}
+        support_reasons = {}
+        shared_pub_union = set()
+        shared_work_union = set()
+        name_matched_pub_union = set()
+        name_matched_work_union = set()
+        all_shared_affils = set()
+        same_grad_inst_flag = False
+        pilot_flag = False
+        supported_profiles = []
+
+        for candidate in openalex_candidates:
+            if not any(name_sanity_check(contributor_name, name) for name in _author_names(candidate)):
+                continue
+
+            if candidate['display_name'] not in name_matches_open_alex:
+                name_matches_open_alex.append(candidate['display_name'])
+
+            candidate_id = candidate.get('id')
+            if not isinstance(candidate_id, str) or not candidate_id.strip():
+                continue
+
+            shared_works = works_by_coauthor.get(candidate_id, [])
+            shared_work_ids = {work['work_id'] for work in shared_works}
+            shared_pubs = {
+                work['doi'] for work in shared_works
+                if isinstance(work.get('doi'), str) and work['doi'].strip()
+            }
+            name_matched_work_union.update(shared_work_ids)
+            name_matched_pub_union.update(shared_pubs)
+
+            # Factual affiliation flags are separate from branch eligibility.
+            cand_affils = self.get_candidate_affiliations(
+                candidate, in_target_years=True
+            )
+            shared_affils = phd_affiliations_at_graduation.intersection(cand_affils)
+            affiliation_supported = bool(
+                phd_affiliations_at_graduation.intersection(
+                    self.get_candidate_affiliations(
+                        candidate, in_target_years=True, must_be_dutch=True
+                    )
+                )
+            )
+            qualifying_works = qualifying_works_by_coauthor.get(candidate_id, [])
+            publication_supported = bool(qualifying_works)
+
+            if not affiliation_supported and not publication_supported:
+                self.logger.debug(
+                    f"Name match '{candidate['display_name']}' lacks qualifying "
+                    f"support; retaining {len(shared_work_ids)} "
+                    "shared publications as unconfirmed evidence."
+                )
+                continue
+
+            supported_profiles.append((
+                candidate, shared_affils, affiliation_supported, qualifying_works,
+                shared_work_ids, shared_pubs,
+            ))
+
+        if autocomplete_initials is not None and supported_profiles:
+            def evidence(match):
+                profile, _, affiliation, publications, _, _ = match
+                return len(publications), affiliation, autocomplete_initials[profile["id"]]
+
+            best_evidence = max(map(evidence, supported_profiles))
+            strongest = [match for match in supported_profiles if evidence(match) == best_evidence]
+            supported_profiles = strongest if len(strongest) == 1 else []
+
+        for candidate, shared_affils, affiliation_supported, qualifying_works, shared_work_ids, shared_pubs in supported_profiles:
+            candidate_id = candidate["id"]
+            publication_supported = bool(qualifying_works)
+            reasons = support_reasons.setdefault(candidate_id, [])
+            if affiliation_supported:
+                affiliation_candidates.setdefault(candidate_id, candidate)
+                if "affiliation" not in reasons:
+                    reasons.append("affiliation")
+            if publication_supported:
+                publication_candidates.setdefault(candidate_id, candidate)
+                if "publication" not in reasons:
+                    reasons.append("publication")
+            all_shared_affils.update(shared_affils)
+
+            # Confirmed publication metadata uses only eligible profiles.
+            shared_work_union.update(shared_work_ids)
+            shared_pub_union.update(shared_pubs)
+
+            if self.institution in shared_affils:
+                same_grad_inst_flag = True
+
+            if candidate_id in self.__class__.supervisors_in_pilot_dataset.values():
+                pilot_flag = True
+
+            self.logger.debug(
+                f"Processing name match '{candidate['display_name']}' for NARCIS name '{contributor_name}': "
+                f"{len(shared_work_ids)} shared publications, "
+                f"{'same graduation institution' if same_grad_inst_flag else 'not same graduation institution'}, and "
+                f"{'in pilot dataset' if pilot_flag else 'not in pilot dataset'}"
+            )
+
+        retained_candidates = dict(affiliation_candidates)
+        for candidate_id, candidate in publication_candidates.items():
+            retained_candidates.setdefault(candidate_id, candidate)
+        matched_candidates = list(retained_candidates.values())
+        criteria_met = bool(matched_candidates)
+
+        # One point per API-searched slot satisfying the affiliation branch.
+        self.deduplication_score += bool(affiliation_candidates)
+        if affiliation_candidates and publication_candidates:
+            sup_match_by = "Shared affiliation at graduation and qualifying shared publication."
+        elif affiliation_candidates:
+            sup_match_by = "Shared affiliation at graduation."
+        elif publication_candidates:
+            sup_match_by = "Qualifying shared publication."
+        else:
+            sup_match_by = ""
+
+        if not criteria_met:
+            shared_work_union = name_matched_work_union
+            shared_pub_union = name_matched_pub_union
+
+        thesis_coauthor_flag = (
+            self.thesis_id is not None and self.thesis_id in shared_work_union
+        )
+        candidate_evidence = [
+            {
+                "id": candidate_id,
+                "name": candidate['display_name'],
+                "orcid": candidate.get('orcid'),
+                "support_reasons": support_reasons[candidate_id],
+                "qualifying_work_ids": [
+                    work['work_id']
+                    for work in qualifying_works_by_coauthor.get(candidate_id, [])
+                ],
+            }
+            for candidate_id, candidate in retained_candidates.items()
+        ]
+
+        # Fill aggregated values
+        supervisor_data.update({
+            "name_matches_open_alex":     name_matches_open_alex,
+            "supervisor":                 matched_candidates,
+            "n_shared_inst_grad":         len(all_shared_affils),
+            "same_grad_inst":             same_grad_inst_flag,
+            "is_sup_in_pilot_dataset":    pilot_flag,
+            "n_shared_pubs":              len(shared_work_union),
+            "shared_pubs":                sorted(shared_pub_union),
+            "shared_work_ids":            sorted(shared_work_union),
+            "is_thesis_coauthor":         thesis_coauthor_flag,
+            "supervisor_confirmed":       criteria_met,
+            "candidate_evidence":         candidate_evidence,
+            "sup_match_by": (
+                sup_match_by if criteria_met else ''
+            ),
+        })
+
+    def _autocomplete_author_profiles(self, name, known_ids):
+        # Whole-name search can miss initials with no indexed equivalent, extra given
+        # names absent from the profile, and joined or split spellings.
+        parsed = HumanName(name)
+        first = parsed.first.strip(".")
+        query = name
+        if parsed.last and is_compact_given_initials(first, parsed.last):
+            query = " ".join(part for part in (*first, parsed.middle, parsed.last) if part)
+        elif parsed.last and parsed.middle and len(first) > 1 and "." not in first and not first.isupper():
+            query = f"{first} {parsed.last}"
+        try:
+            response = requests.get(
+                "https://api.openalex.org/edge/autocomplete/authors",
+                params={"q": query}, timeout=(5, 10),
+            )
+            response.raise_for_status()
+            payload = response.json()
+        except (RequestException, ValueError) as error:
+            self.logger.warning("OpenAlex author autocomplete did not complete: %s", type(error).__name__)
+            return []
+
+        suggestions = payload.get("results") if isinstance(payload, dict) else None
+        if not isinstance(suggestions, list):
+            return []
+
+        seen = set(known_ids)
+        initials = given_name_initials(name)
+        candidates = []
+        for suggestion in suggestions[:10]:
+            identity = _openalex_author_id(suggestion.get("id")) if isinstance(suggestion, dict) else None
+            if not identity or identity in seen:
+                continue
+            seen.add(identity)
+            try:
+                candidate = Authors()[identity]
+            except OpenAlexDailyLimitError:
+                raise
+            except (RequestException, ValueError) as error:
+                self.logger.warning("OpenAlex author profile %s could not be loaded: %s", identity, type(error).__name__)
+                continue
+            canonical_id = _openalex_author_id(candidate.get("id")) if isinstance(candidate, dict) else None
+            if not canonical_id or (canonical_id != identity and canonical_id in seen):
+                continue
+            seen.add(canonical_id)
+            display_name = candidate.get("display_name")
+            if not isinstance(display_name, str) or not display_name.strip():
+                continue
+            score = max((_matching_initials(name, initials, other) for other in _author_names(candidate)), default=0)
+            if score:
+                candidates.append((candidate, score))
+        return sorted(candidates, key=lambda match: match[1], reverse=True)
+
 
     def get_results(self):
         """
@@ -954,6 +1097,10 @@ class AuthorRelations:
             'affiliation_match',
             'phd_match_score',
             'phd_match_by',
+            'phd_decision_reason',
+            'thesis_openalex_id',
+            'phd_thesis_author_id',
+            'verified_thesis_doi',
             'contributor_name_narcis',
             'name_matches_open_alex',
             'contributor_confirmed',
@@ -1027,6 +1174,10 @@ class AuthorRelations:
                 'affiliation_match': self.affiliation_match,
                 'phd_match_score': self.phd_match_score,
                 'phd_match_by': self.phd_match_by,
+                'phd_decision_reason': self.phd_decision_reason,
+                'thesis_openalex_id': self.thesis_id,
+                'phd_thesis_author_id': self.phd_thesis_author_id,
+                'verified_thesis_doi': self.verified_thesis_doi,
                 'contributor_name_narcis': contributor_name_narcis,
                 'name_matches_open_alex': name_matches_open_alex,
                 'contributor_confirmed': contributor_confirmed,
@@ -1074,6 +1225,10 @@ class AuthorRelations:
             result_row['affiliation_match'] = self.affiliation_match
             result_row['phd_match_score'] = self.phd_match_score
             result_row['phd_match_by'] = self.phd_match_by
+            result_row['phd_decision_reason'] = self.phd_decision_reason
+            result_row['thesis_openalex_id'] = self.thesis_id
+            result_row['phd_thesis_author_id'] = self.phd_thesis_author_id
+            result_row['verified_thesis_doi'] = self.verified_thesis_doi
             result_row['processing_error'] = self.processing_error
             result_row['candidate_evidence'] = []
             result_row['deduplication_score'] = self.deduplication_score
@@ -1086,15 +1241,97 @@ class AuthorRelations:
         return results_df
 
 
-def normalize_publication_title(title: str) -> str:
-    """Fold HTML entities, case, accents, punctuation and whitespace for equality."""
-    if not isinstance(title, str):
-        return ""
-    folded = unicodedata.normalize("NFKD", unescape(title).casefold())
-    return " ".join("".join(
-        character if character.isalnum() else " "
-        for character in folded if not unicodedata.combining(character)
-    ).split())
+def _phd_score_order(candidate):
+    return candidate["score"], candidate["max_similarity"], candidate.get("matching_initials", 0)
+
+
+def _author_names(candidate):
+    alternatives = candidate.get("display_name_alternatives")
+    names = [candidate.get("display_name")]
+    if isinstance(alternatives, list):
+        names.extend(alternatives)
+    return [name for name in names if isinstance(name, str) and name.strip()]
+
+
+def _matching_initials(name, initials, other):
+    if not name_sanity_check(name, other) or _conflicting_given_names(name, other, compact_initials=True):
+        return 0
+    other_initials = given_name_initials(other)
+    shared = min(len(initials), len(other_initials))
+    return shared if initials[:shared] == other_initials[:shared] else 0
+
+
+def _conflicting_given_names(first, second, *, compact_initials=False):
+    def full_given_name(name):
+        parsed = HumanName(name or "")
+        given = first_token_of_given(parsed)
+        if compact_initials and is_compact_given_initials(given, parsed.last):
+            return ""
+        key = normalize_publication_title(given)
+        return key if key.isalpha() and len(key) >= 3 else ""
+    left, right = full_given_name(first), full_given_name(second)
+    return bool(left and right and left != right)
+
+
+def _authorship_name(authorship):
+    return authorship.get("raw_author_name") or (authorship.get("author") or {}).get("display_name") or ""
+
+
+def _openalex_work_id(value):
+    match = re.fullmatch(r"(?:https?://openalex\.org/)?(W[0-9]+)", value) if isinstance(value, str) else None
+    return match[1] if match else None
+
+
+def _matches_thesis_work(work, title, year):
+    published = work.get("publication_year")
+    title_key = normalize_publication_title(title)
+    return bool(
+        _openalex_work_id(work.get("work_id") or work.get("id"))
+        and work.get("type") == "dissertation" and pd.notna(published) and abs(published - year) <= 1
+        and title_key and normalize_publication_title(work.get("title")) == title_key
+    )
+
+
+def _thesis_bylines(work, name):
+    matches = {}
+    for authorship in work.get("authorships") or []:
+        identity = _openalex_author_id((authorship.get("author") or {}).get("id"))
+        raw_name = _authorship_name(authorship)
+        if identity and raw_name and name_sanity_check(name, raw_name):
+            matches.setdefault(identity, authorship)
+    return list(matches.values())
+
+
+def _count_phd_coauthored_works(works, name, author_id, contributors, year, title):
+    early_names = [value for rank, value in contributors if rank in {1, 2}]
+    identity = _openalex_author_id(author_id)
+    if not early_names or not name or not identity:
+        return 0
+    title_key = normalize_publication_title(title)
+    matches = set()
+    for work in works.to_dict("records"):
+        work_id = _openalex_work_id(work.get("work_id"))
+        published = work.get("publication_year")
+        authorships = work.get("authorships") or []
+        if (
+            not work_id or pd.isna(published) or not year - 4 <= published <= year + 1
+            or work.get("type") == "dissertation" or normalize_publication_title(work.get("title")) == title_key
+            or not 2 <= len(authorships) <= 20
+        ):
+            continue
+        printed_names = [
+            (_openalex_author_id((authorship.get("author") or {}).get("id")), _authorship_name(authorship))
+            for authorship in authorships
+        ]
+        if not any(person == identity and printed and name_sanity_check(name, printed)
+                   for person, printed in printed_names):
+            continue
+        if any(
+            person != identity and printed and name_sanity_check(contributor, printed)
+            for contributor in early_names for person, printed in printed_names
+        ):
+            matches.add(work_id)
+    return len(matches)
 
 
 def build_publication_indexes(works: pd.DataFrame, year: int, thesis_title: str) -> dict:
@@ -1174,7 +1411,7 @@ def build_publication_indexes(works: pd.DataFrame, year: int, thesis_title: str)
 def _openalex_author_id(value):
     if isinstance(value, str):
         match = re.fullmatch(r"(?:https?://openalex\.org/)?(A[0-9]+)", value)
-        if match:
+        if match and match.group(1) not in {"A9999999999", "A5317838346"}:
             return match.group(1)
     return None
 
@@ -1195,37 +1432,22 @@ def contributor_columns(columns):
     )
 
 
-def get_authored_works(author_id: str, author_name: str) -> pd.DataFrame:
-    """
-    Return at most 100 works from the author's first OpenAlex results page.
+_WORK_FIELDS = ["id", "title", "doi", "publication_year", "type", "authorships"]
 
-    This intentional cap bounds each publication lookup. Thesis title matching
-    and shared-publication calculations use only these works and may miss
-    relevant publications outside this page. Include authorships so contributor
-    coauthorship can be checked without fetching contributors' works. OpenAlex
-    returns only the first 100 authorships per work; no further lookups are made.
-    """ 
-    
-    properties_to_select = ["id", "title", "doi", "publication_year", "type", "authorships"]
-    
-    # Request a single page explicitly to keep publication lookups bounded.
-    works = pd.DataFrame(
-        Works()
-        .filter(author={"id": author_id})
-        .select(properties_to_select)
-        .get(page=1, per_page=100),
-        columns=properties_to_select # make sure the dataframe has these columns, even when it's empty
-        )
-    
-    # Make it clear that the id we got here is the work id
-    works = works.rename(columns={'id': 'work_id'})
 
-    # Add the authorship of the author we're looking at
+def _authored_works_frame(results, author_id, author_name):
+    works = pd.DataFrame(results, columns=_WORK_FIELDS).rename(columns={"id": "work_id"})
     works.insert(0, "author_id", author_id)
     works.insert(1, "author_name", author_name)
     works["retrieval_order"] = range(len(works))
-    
     return works
+
+
+def get_authored_works(author_id: str, author_name: str) -> pd.DataFrame:
+    """Read at most 100 works, including the authorships returned on the first page."""
+    query = Works().filter(author={"id": author_id}).select(_WORK_FIELDS)
+    return _authored_works_frame(query.get(page=1, per_page=100), author_id, author_name)
+
 
 def get_works_in_target_years(works: pd.DataFrame, year: int, years_offset: list[int]) -> pd.DataFrame:
     """
@@ -1313,25 +1535,11 @@ def compute_and_sort_works_by_title_similarities(works: pd.DataFrame, reference_
 
 
 def remove_duplicate_phd_candidates(extraction_df: pd.DataFrame) -> pd.DataFrame:
-    """
-    Remove confirmed duplicate PhD candidates with different integer IDs.
-
-    Only candidates with a nonempty phd_match_by value enter deduplication;
-    unconfirmed source records retain all their contributor rows even if they
-    share a tentative identity with another record. Prefer ORCIDs for identifying
-    confirmed candidates and use OpenAlex IDs when no ORCID is available. For
-    duplicates, keep the integer ID with the highest per-thesis deduplication_score:
-    API-searched contributor slots satisfying the name-and-affiliation branch.
-    Inputs without that field use confirmed-contributor counts. Ties
-    are resolved by keeping the first integer ID. Add all duplicate source-record
-    metadata, PhD names, and OpenAlex IDs to the retained candidate for diagnostics.
-    """
-    candidates = (
-        extraction_df.drop_duplicates(subset="integer_id").copy().reset_index(drop=True)
-    )
-    candidates["duplicate_id"] = (
-        candidates["phd_orcid"].replace("", pd.NA).fillna(candidates["phd_id"])
-    )
+    """Deduplicate verified thesis DOIs and keep distinct source theses."""
+    if "verified_thesis_doi" not in extraction_df:
+        return extraction_df if "duplicate_phds" in extraction_df else extraction_df.assign(duplicate_phds=None)
+    candidates = extraction_df.drop_duplicates(subset="integer_id").copy().reset_index(drop=True)
+    candidates["duplicate_id"] = candidates["verified_thesis_doi"].map(doi_key)
     if "deduplication_score" in extraction_df:
         selection_scores = extraction_df.groupby("integer_id", sort=False)["deduplication_score"].first()
     else:
@@ -1390,7 +1598,7 @@ def remove_duplicate_phd_candidates(extraction_df: pd.DataFrame) -> pd.DataFrame
 
     n_removed_candidates = len(duplicate_integer_ids)
     candidate_label = "candidate" if n_removed_candidates == 1 else "candidates"
-    print(f"Removed {n_removed_candidates} duplicate PhD {candidate_label}.")
+    print(f"Removed {n_removed_candidates} duplicate thesis {candidate_label}.")
 
     return result
 
@@ -1401,6 +1609,7 @@ def find_phd_and_supervisors_in_row(
     row_number=None,
     total_rows=None,
     min_rank_contrib=None,
+    thesis_metadata=(),
 ):
     """
     Finds author relations information from a DataFrame row.
@@ -1415,6 +1624,7 @@ def find_phd_and_supervisors_in_row(
         total_rows (int, optional): The total number of rows being processed.
         min_rank_contrib (int, optional): Last source rank eligible for name search;
             None or 0 searches all populated slots.
+        thesis_metadata: Prepared metadata records for the source thesis.
 
     Returns:
         pd.DataFrame: A DataFrame with columns as specified.
@@ -1424,7 +1634,6 @@ def find_phd_and_supervisors_in_row(
     thesis_identifier = row['thesis_identifier']
     phd_name = row['phd_name']
     title = row['title']
-    year = int(row['year'])
     institution = row['institution']
     contributors = [
         (int(column.split('_')[1]), row[column])
@@ -1450,14 +1659,16 @@ def find_phd_and_supervisors_in_row(
             integer_id=integer_id,
             phd_name=phd_name,
             title=title,
-            year=year,
+            year=row.get('year'),
             institution=institution,
             contributors=contributors,
             model=model,
             years_tolerance=-4, # cf. issue #19
             thesis_identifier=thesis_identifier,
             min_rank_contrib=min_rank_contrib,
+            thesis_metadata=thesis_metadata,
         )
+        year = author_relations.year
 
         started_at = monotonic()
         author_relations.log_progress(

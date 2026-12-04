@@ -71,7 +71,7 @@ def load_dataset(config: Optional[dict] = None) -> pd.DataFrame:
         print(f"Dataset loaded.")
     
     # Read the respective dataset
-    df = pd.read_csv(actual_dataset_path)
+    df = pd.read_csv(actual_dataset_path, low_memory=False)
         
     print(f"The source dataset has {len(df)} rows.")
 
@@ -104,11 +104,7 @@ def load_dataset(config: Optional[dict] = None) -> pd.DataFrame:
         else:
             print("Taking the full (sub)set...")
     
-    # Drop rows that don't have a PhD name. 
-    # These can occur in the gold standard subset
-    df = df.dropna(subset=["phd_name"])
-    
-    print(f"After sampling and removing rows where PhD name is empty, we have {len(df)} rows left.")
+    print(f"After sampling, {len(df)} rows are available for thesis and PhD lookup.")
     
     return df
 
