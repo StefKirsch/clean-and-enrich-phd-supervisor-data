@@ -364,21 +364,26 @@ class ContributorMatchPlotter:
     _NO_CONTRIBUTOR = "No contributor listed in the NARCIS thesis metadata"
     _PHD_UNCONFIRMED = "Contributor check skipped because the PhD was not confirmed"
     _NOT_SEARCHED = "Contributor check not run"
-    _LOCAL_NO_MATCH = "No identifiable coauthor with a matching name on non-thesis works around graduation"
+    _LOCAL_NO_MATCH = "No matching coauthor on qualifying works around graduation"
     _NO_NAME_MATCH = "No contributor name match recorded in OpenAlex"
     _NAME_ONLY = "Name matched, with no shared works and no affiliation meeting confirmation rules"
     _UNQUALIFIED_WORKS = "Name matched and shared works found, but neither works nor affiliation met confirmation rules"
     _LOCAL_MATCH = "Coauthor name matched on a non-thesis work around graduation"
+    _LOCAL_THESIS_MATCH = "Local name match on the thesis or a work with its title"
+    _THESIS_COAUTHORSHIP = "Coauthorship on the thesis or a work with its title."
     _CONFIRMED_EVIDENCE = {
         "Qualifying shared publication.": "Non-thesis coauthorship around graduation only",
         "Shared affiliation at graduation.": "Shared affiliation around graduation only",
         "Shared affiliation at graduation and qualifying shared publication.":
             "Non-thesis coauthorship and shared affiliation around graduation",
+        _THESIS_COAUTHORSHIP: "Coauthorship on the thesis or a work with its title",
+        "Shared affiliation at graduation and coauthorship on the thesis or a work with its title.":
+            "Shared affiliation and coauthorship on the thesis or a work with its title",
     }
     _OTHER_CONFIRMED = "Contributor confirmed with other or unrecorded evidence"
     _BAR_CATEGORIES = [
         _NO_CONTRIBUTOR, _PHD_UNCONFIRMED, _NOT_SEARCHED, _LOCAL_NO_MATCH, _NO_NAME_MATCH, _NAME_ONLY,
-        _UNQUALIFIED_WORKS, _LOCAL_MATCH, *_CONFIRMED_EVIDENCE.values(), _OTHER_CONFIRMED,
+        _UNQUALIFIED_WORKS, _LOCAL_MATCH, _LOCAL_THESIS_MATCH, *_CONFIRMED_EVIDENCE.values(), _OTHER_CONFIRMED,
     ]
     CONFIRMATION_STACK_ORDER = [
         _NO_CONTRIBUTOR, _PHD_UNCONFIRMED, _NOT_SEARCHED,
@@ -386,7 +391,9 @@ class ContributorMatchPlotter:
         _CONFIRMED_EVIDENCE["Shared affiliation at graduation."],
         _CONFIRMED_EVIDENCE["Qualifying shared publication."],
         _CONFIRMED_EVIDENCE["Shared affiliation at graduation and qualifying shared publication."],
-        _LOCAL_MATCH, _OTHER_CONFIRMED,
+        _CONFIRMED_EVIDENCE[_THESIS_COAUTHORSHIP],
+        _CONFIRMED_EVIDENCE["Shared affiliation at graduation and coauthorship on the thesis or a work with its title."],
+        _LOCAL_MATCH, _LOCAL_THESIS_MATCH, _OTHER_CONFIRMED,
     ]
 
     # -----------------------------------------------------------------
@@ -492,9 +499,10 @@ class ContributorMatchPlotter:
     def _determine_category_row(self, row: pd.Series) -> str:
         lookup_method = row.get("contributor_lookup_method")
         if row["contributor_confirmed"]:
+            evidence = row.get("sup_match_by")
             if lookup_method == "local_coauthor":
-                return self._LOCAL_MATCH
-            return self._CONFIRMED_EVIDENCE.get(row.get("sup_match_by"), self._OTHER_CONFIRMED)
+                return self._LOCAL_THESIS_MATCH if evidence == self._THESIS_COAUTHORSHIP else self._LOCAL_MATCH
+            return self._CONFIRMED_EVIDENCE.get(evidence, self._OTHER_CONFIRMED)
         source_rank = row.get("contributor_rank")
         if row.get("contributor_name_narcis") == "" and (pd.isna(source_rank) or not str(source_rank).strip()):
             return self._NO_CONTRIBUTOR

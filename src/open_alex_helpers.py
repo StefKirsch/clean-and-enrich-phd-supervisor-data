@@ -631,13 +631,13 @@ class AuthorRelations:
             'contributor_lookup_method': 'not_searched',
         }
 
-    def _match_local_coauthor(self, supervisor_data, qualifying_authorships):
+    def _match_local_coauthor(self, supervisor_data, publication_indexes):
         """Choose the listed name's best supported identity without any requests."""
         candidates = {}
         source_name = supervisor_data['contributor_name_narcis']
         phd_id = _openalex_author_id(self.phd_candidate.get('id'))
         phd_orcid = _orcid_id(self.phd_candidate.get('orcid'))
-        for work, author in qualifying_authorships:
+        for work, author in publication_indexes['qualifying_authorships']:
             name = author.get('display_name')
             if not isinstance(name, str) or not name.strip():
                 continue
@@ -655,7 +655,7 @@ class AuthorRelations:
             })
             if orcid and not candidate['profile']['orcid']:
                 candidate['profile']['orcid'] = author['orcid']
-            work_key = work['work_id'].rsplit('/', 1)[-1]
+            work_key = _openalex_work_id(work['work_id'])
             candidate['works'].setdefault(work_key, work)
 
         supervisor_data['contributor_lookup_method'] = 'local_coauthor'
@@ -669,18 +669,23 @@ class AuthorRelations:
         profile = selected['profile']
         works = list(selected['works'].values())
         work_ids = [work['work_id'] for work in works]
+        thesis_supported = bool(selected['works'].keys() & publication_indexes['thesis_work_ids'])
         supervisor_data.update({
             'supervisor': [profile],
             'supervisor_confirmed': True,
-            'sup_match_by': 'Qualifying shared publication.',
+            'sup_match_by': (
+                'Coauthorship on the thesis or a work with its title.' if thesis_supported
+                else 'Qualifying shared publication.'
+            ),
             'n_shared_pubs': len(work_ids),
             'shared_work_ids': work_ids,
             'shared_pubs': sorted({work['doi'] for work in works
                                    if isinstance(work.get('doi'), str) and work['doi'].strip()}),
-            'is_thesis_coauthor': self.thesis_id in work_ids,
+            'is_thesis_coauthor': _openalex_work_id(self.thesis_id) in selected['works'],
             'candidate_evidence': [{
                 'id': profile['id'], 'name': profile['display_name'],
-                'orcid': profile['orcid'], 'support_reasons': ['publication'],
+                'orcid': profile['orcid'],
+                'support_reasons': ['publication', 'thesis'] if thesis_supported else ['publication'],
                 'qualifying_work_ids': work_ids,
             }],
         })
@@ -695,8 +700,9 @@ class AuthorRelations:
         passing the name sanity check and either the shared-affiliation requirements
         (including the Dutch-affiliation check) or qualifying publication support.
         Publication support requires a distinct, valid work ID, a year from
-        graduation - 4 through graduation + 1, a non-dissertation type, and a
-        normalized title different from the thesis title. It needs no affiliation.
+        graduation - 4 through graduation + 1, and no affiliation. The identified
+        thesis and works with its normalized title qualify, including dissertations.
+        Other dissertations are excluded.
         Merge identities and shared-publication metadata across retained profiles.
         If none qualify, retain shared-publication evidence from name matches
         without confirming the contributor.
@@ -770,7 +776,7 @@ class AuthorRelations:
 
         self.potential_supervisors = []
         publication_indexes = build_publication_indexes(
-            self.phd_publications, self.year, self.title
+            self.phd_publications, self.year, self.title, thesis_id=self.thesis_id,
         )
         for contributor_rank, contributor_name in self.contributors:
             self.active_contributor_name = contributor_name
@@ -785,9 +791,7 @@ class AuthorRelations:
             if not self.allow_contributor_search or (
                 self.min_rank_contrib and contributor_rank > self.min_rank_contrib
             ):
-                self._match_local_coauthor(
-                    supervisor_data, publication_indexes['qualifying_authorships']
-                )
+                self._match_local_coauthor(supervisor_data, publication_indexes)
                 self.potential_supervisors.append(supervisor_data)
                 self.log_progress(
                     'LOCAL CONTRIBUTOR END',
@@ -854,6 +858,7 @@ class AuthorRelations:
         contributor_name = supervisor_data["contributor_name_narcis"]
         works_by_coauthor = publication_indexes["works_by_coauthor"]
         qualifying_works_by_coauthor = publication_indexes["qualifying_works_by_coauthor"]
+        thesis_work_ids = publication_indexes["thesis_work_ids"]
 
         name_matches_open_alex = [] # Name match with OpenAlex
         affiliation_candidates = {}
@@ -937,6 +942,10 @@ class AuthorRelations:
                 publication_candidates.setdefault(candidate_id, candidate)
                 if "publication" not in reasons:
                     reasons.append("publication")
+                if "thesis" not in reasons and any(
+                    _openalex_work_id(work["work_id"]) in thesis_work_ids for work in qualifying_works
+                ):
+                    reasons.append("thesis")
             all_shared_affils.update(shared_affils)
 
             # Confirmed publication metadata uses only eligible profiles.
@@ -964,7 +973,12 @@ class AuthorRelations:
 
         # One point per API-searched slot satisfying the affiliation branch.
         self.deduplication_score += bool(affiliation_candidates)
-        if affiliation_candidates and publication_candidates:
+        thesis_supported = any("thesis" in reasons for reasons in support_reasons.values())
+        if affiliation_candidates and thesis_supported:
+            sup_match_by = "Shared affiliation at graduation and coauthorship on the thesis or a work with its title."
+        elif thesis_supported:
+            sup_match_by = "Coauthorship on the thesis or a work with its title."
+        elif affiliation_candidates and publication_candidates:
             sup_match_by = "Shared affiliation at graduation and qualifying shared publication."
         elif affiliation_candidates:
             sup_match_by = "Shared affiliation at graduation."
@@ -977,8 +991,9 @@ class AuthorRelations:
             shared_work_union = name_matched_work_union
             shared_pub_union = name_matched_pub_union
 
-        thesis_coauthor_flag = (
-            self.thesis_id is not None and self.thesis_id in shared_work_union
+        thesis_key = _openalex_work_id(self.thesis_id)
+        thesis_coauthor_flag = bool(
+            thesis_key and any(_openalex_work_id(work_id) == thesis_key for work_id in shared_work_union)
         )
         candidate_evidence = [
             {
@@ -1334,12 +1349,13 @@ def _count_phd_coauthored_works(works, name, author_id, contributors, year, titl
     return len(matches)
 
 
-def build_publication_indexes(works: pd.DataFrame, year: int, thesis_title: str) -> dict:
+def build_publication_indexes(works: pd.DataFrame, year: int, thesis_title: str, *, thesis_id=None) -> dict:
     """Index fetched works and author identities locally in API retrieval order.
 
     Shared-work lists retain all nonempty work IDs and their DOI metadata.
-    Qualifying lists require OpenAlex work IDs, graduation - 4 through + 1,
-    non-dissertation types, and titles distinct from the normalized thesis title.
+    Qualifying lists require OpenAlex work IDs and dates from graduation - 4
+    through + 1. Dissertations qualify when identified as the thesis by ID or
+    by the normalized title.
     Qualifying lists contain one record per distinct work ID and coauthor.
     Names and ORCIDs remain grouped by their authorship's author ID.
     Qualifying authorships also retain missing author IDs for local ORCID fallback.
@@ -1349,6 +1365,8 @@ def build_publication_indexes(works: pd.DataFrame, year: int, thesis_title: str)
     coauthors = {}
     qualifying_seen = {}
     qualifying_authorships = []
+    thesis_work_ids = set()
+    thesis_key = _openalex_work_id(thesis_id)
     normalized_thesis_title = normalize_publication_title(thesis_title)
     if not isinstance(works, pd.DataFrame):
         works = pd.DataFrame(works)
@@ -1361,20 +1379,22 @@ def build_publication_indexes(works: pd.DataFrame, year: int, thesis_title: str)
             continue
         work_id = work.get("work_id")
         has_work_id = isinstance(work_id, str) and bool(work_id.strip())
-        valid_work_id = (
-            re.fullmatch(r"(?:https?://openalex\.org/)?(W[0-9]+)", work_id)
-            if has_work_id else None
+        work_key = _openalex_work_id(work_id)
+        thesis_related = (work_key is not None and work_key == thesis_key) or bool(
+            normalized_thesis_title
+            and normalize_publication_title(work.get("title")) == normalized_thesis_title
         )
         publication_year = pd.to_numeric(work.get("publication_year"), errors="coerce")
         work_type = work.get("type")
         is_dissertation = isinstance(work_type, str) and work_type == "dissertation"
         qualifies = bool(
-            valid_work_id
+            work_key
             and pd.notna(publication_year)
             and year - 4 <= publication_year <= year + 1
-            and not is_dissertation
-            and normalize_publication_title(work.get("title")) != normalized_thesis_title
+            and (thesis_related or not is_dissertation)
         )
+        if qualifies and thesis_related:
+            thesis_work_ids.add(work_key)
         seen_authors = set()
         for authorship in authorships:
             author = authorship.get("author") if isinstance(authorship, dict) else None
@@ -1396,15 +1416,16 @@ def build_publication_indexes(works: pd.DataFrame, year: int, thesis_title: str)
             seen_authors.add(author_id)
             if has_work_id:
                 works_by_coauthor.setdefault(author_id, []).append(work)
-            if qualifies and valid_work_id.group(1) not in qualifying_seen.setdefault(author_id, set()):
+            if qualifies and work_key not in qualifying_seen.setdefault(author_id, set()):
                 qualifying_works_by_coauthor.setdefault(author_id, []).append(work)
-                qualifying_seen[author_id].add(valid_work_id.group(1))
+                qualifying_seen[author_id].add(work_key)
 
     return {
         "works_by_coauthor": works_by_coauthor,
         "qualifying_works_by_coauthor": qualifying_works_by_coauthor,
         "coauthors": coauthors,
         "qualifying_authorships": qualifying_authorships,
+        "thesis_work_ids": thesis_work_ids,
     }
 
 
