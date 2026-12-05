@@ -454,6 +454,23 @@ def first_token_of_given(hn: HumanName) -> str:
     given = " ".join(p for p in [hn.first, hn.middle] if p).strip()
     return given.split()[0] if given else ""
 
+
+def is_compact_given_initials(token: str, surname: str) -> bool:
+    return 2 <= len(token) <= 6 and token.isalpha() and token.isupper() and not surname.isupper()
+
+
+def given_name_initials(name: str) -> str:
+    """Read initials from spelled-out, dotted, spaced and compact given names."""
+    parsed = HumanName(name)
+    tokens = re.split(r"[.\s]+", f"{parsed.first} {parsed.middle}".strip())
+    return "".join(
+        _letters_upper(token)
+        if is_compact_given_initials(token, parsed.last)
+        else _first_alpha(token) or ""
+        for token in tokens
+    )
+
+
 def _surname_components(hn: HumanName):
     """
     Return (components, has_dash):
