@@ -2,6 +2,12 @@ import yaml
 import pandas as pd
 from typing import Optional
 
+def validate_contributor_search_limit(value):
+    """Accept an unlimited search or a nonnegative source-rank cutoff."""
+    if value is not None and (type(value) is not int or value < 0):
+        raise ValueError("min_rank_contrib must be None or a nonnegative integer.")
+    return value
+
 def read_config(config_path: str) -> dict:
     """
     Reads a YAML configuration file.
@@ -18,6 +24,8 @@ def read_config(config_path: str) -> dict:
     print(f"Reading configuration from {config_path}...")
     with open(config_path, 'r', encoding='utf-8') as f:
         config = yaml.safe_load(f)
+
+    validate_contributor_search_limit(config.get('min_rank_contrib'))
         
     if config.get('use_sample_for_gold_standard', None):
         output_filename = config.get('output_filename_gold_standard')
@@ -63,7 +71,7 @@ def load_dataset(config: Optional[dict] = None) -> pd.DataFrame:
         print(f"Dataset loaded.")
     
     # Read the respective dataset
-    df = pd.read_csv(actual_dataset_path)
+    df = pd.read_csv(actual_dataset_path, low_memory=False)
         
     print(f"The source dataset has {len(df)} rows.")
 
@@ -96,11 +104,7 @@ def load_dataset(config: Optional[dict] = None) -> pd.DataFrame:
         else:
             print("Taking the full (sub)set...")
     
-    # Drop rows that don't have a PhD name. 
-    # These can occur in the gold standard subset
-    df = df.dropna(subset=["phd_name"])
-    
-    print(f"After sampling and removing rows where PhD name is empty, we have {len(df)} rows left.")
+    print(f"After sampling, {len(df)} rows are available for thesis and PhD lookup.")
     
     return df
 

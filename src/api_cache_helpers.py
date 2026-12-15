@@ -184,7 +184,7 @@ def initialize_request_cache():
 
     Print startup diagnostics, using response creation dates rather than file dates.
     The cache is set to never expire, so it will continue to store responses indefinitely.
-    To clear the cache, call `requests_cache.clear()`.  To delete the cache, call `requests_cache.uninstall_cache()`.
+    To clear cached responses, call `requests_cache.clear()`.
     """
     cache_path = Path('openalex_cache.sqlite').resolve()
     cache_exists = cache_path.is_file()
